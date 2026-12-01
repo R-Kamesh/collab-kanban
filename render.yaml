@@ -1,0 +1,92 @@
+# Render Blueprint — creates Redis, the API and the web frontend from this repo.
+# Dashboard → New → Blueprint → pick this repository. Render will ask for every value marked
+# `sync: false`; see "Deploy to Render" in README.md for what to paste.
+#
+# Topology (the browser only talks to the web service; nginx proxies /api and /socket.io):
+#   browser ──https──▶ collab-kanban-web (nginx) ──https──▶ collab-kanban-api ──▶ MongoDB Atlas
+#                                                                         └──▶ collab-kanban-redis
+
+services:
+  # Redis-compatible Key Value store: cache, presence, refresh tokens, rate limits, socket pub/sub.
+  - type: keyvalue
+    name: collab-kanban-redis
+    plan: free
+    region: oregon
+    maxmemoryPolicy: noeviction
+    ipAllowList: [] # private: reachable only from services in this Render account
+
+  # Express + Socket.io API
+  - type: web
+    name: collab-kanban-api
+    runtime: docker
+    plan: free
+    region: oregon
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: ./backend
+    healthCheckPath: /api/health
+    autoDeploy: true
+    buildFilter:
+      paths:
+        - backend/**
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: MONGO_URI
+        sync: false # mongodb+srv://USER:PASSWORD@CLUSTER.mongodb.net/collab_kanban?retryWrites=true&w=majority
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: collab-kanban-redis
+          property: connectionString
+      - key: JWT_ACCESS_SECRET
+        generateValue: true
+      - key: JWT_REFRESH_SECRET
+        generateValue: true
+      - key: JWT_ACCESS_TTL_SECONDS
+        value: "900"
+      - key: JWT_REFRESH_TTL_SECONDS
+        value: "604800"
+      - key: BOARD_CACHE_TTL_SECONDS
+        value: "300"
+      - key: CLIENT_ORIGIN
+        sync: false # the web service URL, e.g. https://collab-kanban-web.onrender.com
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: COOKIE_SAMESITE
+        value: strict
+      # Hops between the browser and Express: Render edge → nginx (web) → Render edge → API.
+      # Verify after deploy: https://<web-url>/api/health must show YOUR public IP as clientIp.
+      - key: TRUST_PROXY
+        value: "3"
+      - key: RATE_LIMIT_WINDOW_MS
+        value: "60000"
+      - key: RATE_LIMIT_MAX
+        value: "1000"
+      - key: AUTH_RATE_LIMIT_WINDOW_MS
+        value: "900000"
+      - key: AUTH_RATE_LIMIT_MAX
+        value: "20"
+      - key: REFRESH_RATE_LIMIT_MAX
+        value: "60"
+      - key: MONGO_MAX_POOL_SIZE
+        value: "20"
+
+  # React SPA served by nginx, which reverse-proxies the API on the same origin.
+  - type: web
+    name: collab-kanban-web
+    runtime: docker
+    plan: free
+    region: oregon
+    dockerfilePath: ./frontend/Dockerfile
+    dockerContext: ./frontend
+    healthCheckPath: /healthz
+    autoDeploy: true
+    buildFilter:
+      paths:
+        - frontend/**
+    envVars:
+      - key: BACKEND_UPSTREAM
+        sync: false # the API service URL, e.g. https://collab-kanban-api.onrender.com
+      # Render routes by Host header, so send the API's own hostname upstream.
+      - key: BACKEND_HOST_HEADER
+        value: $proxy_host

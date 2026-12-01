@@ -1,0 +1,90 @@
+# nginx config TEMPLATE. The official nginx image runs envsubst on files in
+# /etc/nginx/templates at startup, filling only variables that exist in the environment:
+#
+#   PORT                   port nginx listens on (80 in Docker Compose; Render injects 10000)
+#   BACKEND_UPSTREAM       where /api and /socket.io are forwarded
+#                            Compose: http://backend:5000
+#                            Render : https://<your-api-service>.onrender.com
+#   BACKEND_HOST_HEADER    Host header sent upstream
+#                            Compose: $http_host   (keeps the browser's host, used for same-origin CORS)
+#                            Render : $proxy_host  (Render routes requests by Host)
+#   NGINX_LOCAL_RESOLVERS  DNS servers from /etc/resolv.conf (set by the image when
+#                          NGINX_ENTRYPOINT_LOCAL_RESOLVERS=1), so the upstream is re-resolved
+#                          periodically instead of only once at startup.
+#
+# The browser only ever talks to this server (single origin), so the SameSite=strict refresh
+# cookie and WebSockets work the same locally and in production.
+
+map $http_upgrade $connection_upgrade {
+  default upgrade;
+  ''      close;
+}
+
+server {
+  listen ${PORT};
+  server_name _;
+
+  root /usr/share/nginx/html;
+  index index.html;
+
+  client_max_body_size 2m;
+
+  resolver ${NGINX_LOCAL_RESOLVERS} valid=30s ipv6=off;
+  resolver_timeout 5s;
+
+  gzip on;
+  gzip_comp_level 5;
+  gzip_min_length 1024;
+  gzip_proxied any;
+  gzip_types text/plain text/css application/javascript application/json image/svg+xml;
+
+  location = /healthz {
+    access_log off;
+    default_type text/plain;
+    return 200 'ok';
+  }
+
+  location /api/ {
+    set $backend_upstream ${BACKEND_UPSTREAM};
+    proxy_pass $backend_upstream;
+    proxy_http_version 1.1;
+    proxy_ssl_server_name on;
+    proxy_set_header Host ${BACKEND_HOST_HEADER};
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Connection "";
+    proxy_connect_timeout 75s;
+    proxy_read_timeout 90s;
+  }
+
+  location /socket.io/ {
+    set $backend_upstream ${BACKEND_UPSTREAM};
+    proxy_pass $backend_upstream;
+    proxy_http_version 1.1;
+    proxy_ssl_server_name on;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $connection_upgrade;
+    proxy_set_header Host ${BACKEND_HOST_HEADER};
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_buffering off;
+    proxy_connect_timeout 75s;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+  }
+
+  # Vite emits content-hashed filenames under /assets, safe to cache forever.
+  location /assets/ {
+    expires 1y;
+    add_header Cache-Control "public, immutable";
+    try_files $uri =404;
+  }
+
+  # SPA fallback; index.html itself must never be cached so new deploys load immediately.
+  location / {
+    add_header Cache-Control "no-cache";
+    try_files $uri $uri/ /index.html;
+  }
+}
