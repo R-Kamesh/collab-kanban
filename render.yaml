@@ -1,4 +1,4 @@
-﻿# Render Blueprint â€” creates Redis, the API and the web frontend from this repo.
+# Render Blueprint â€” creates Redis, the API and the web frontend from this repo.
 # Dashboard â†’ New â†’ Blueprint â†’ pick this repository. Render will ask for every value marked
 # `sync: false`; see "Deploy to Render" in README.md for what to paste.
 #
