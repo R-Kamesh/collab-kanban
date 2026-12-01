@@ -220,7 +220,7 @@ git push -u origin main
 `.env`, `node_modules` and `dist` are already in `.gitignore`, so your secrets aren't uploaded.
 
 ### 2. Create the MongoDB Atlas database
-1. On cloud.mongodb.com, create a **free M0** cluster. Pick the AWS region closest to Render's `oregon` region, such as `us-west-2`.
+1. On cloud.mongodb.com, create a **free M0** cluster. Keep the database and Render in nearby regions. `render.yaml` uses `singapore`, which suits an Atlas cluster in `ap-south-1` (Mumbai) or `ap-southeast-1`. If your cluster is elsewhere, change `region:` in `render.yaml` to match.
 2. **Database Access** → add a database user with a password. Avoid `@ : / ?` in the password, or URL-encode them.
 3. **Network Access** → add `0.0.0.0/0`. Render's free services don't have fixed IP addresses.
 4. **Connect → Drivers** → copy the connection string and add the database name before the `?`:

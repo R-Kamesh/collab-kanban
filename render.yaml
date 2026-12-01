@@ -1,17 +1,17 @@
-# Render Blueprint — creates Redis, the API and the web frontend from this repo.
-# Dashboard → New → Blueprint → pick this repository. Render will ask for every value marked
+﻿# Render Blueprint â€” creates Redis, the API and the web frontend from this repo.
+# Dashboard â†’ New â†’ Blueprint â†’ pick this repository. Render will ask for every value marked
 # `sync: false`; see "Deploy to Render" in README.md for what to paste.
 #
 # Topology (the browser only talks to the web service; nginx proxies /api and /socket.io):
-#   browser ──https──▶ collab-kanban-web (nginx) ──https──▶ collab-kanban-api ──▶ MongoDB Atlas
-#                                                                         └──▶ collab-kanban-redis
+#   browser â”€â”€httpsâ”€â”€â–¶ collab-kanban-web (nginx) â”€â”€httpsâ”€â”€â–¶ collab-kanban-api â”€â”€â–¶ MongoDB Atlas
+#                                                                         â””â”€â”€â–¶ collab-kanban-redis
 
 services:
   # Redis-compatible Key Value store: cache, presence, refresh tokens, rate limits, socket pub/sub.
   - type: keyvalue
     name: collab-kanban-redis
     plan: free
-    region: oregon
+    region: singapore
     maxmemoryPolicy: noeviction
     ipAllowList: [] # private: reachable only from services in this Render account
 
@@ -20,7 +20,7 @@ services:
     name: collab-kanban-api
     runtime: docker
     plan: free
-    region: oregon
+    region: singapore
     dockerfilePath: ./backend/Dockerfile
     dockerContext: ./backend
     healthCheckPath: /api/health
@@ -54,7 +54,7 @@ services:
         value: "true"
       - key: COOKIE_SAMESITE
         value: strict
-      # Hops between the browser and Express: Render edge → nginx (web) → Render edge → API.
+      # Hops between the browser and Express: Render edge â†’ nginx (web) â†’ Render edge â†’ API.
       # Verify after deploy: https://<web-url>/api/health must show YOUR public IP as clientIp.
       - key: TRUST_PROXY
         value: "3"
@@ -76,7 +76,7 @@ services:
     name: collab-kanban-web
     runtime: docker
     plan: free
-    region: oregon
+    region: singapore
     dockerfilePath: ./frontend/Dockerfile
     dockerContext: ./frontend
     healthCheckPath: /healthz
