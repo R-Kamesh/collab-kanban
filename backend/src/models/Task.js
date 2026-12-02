@@ -129,6 +129,31 @@ taskSchema.index({ boardId: 1, status: 1, order: 1 });
 taskSchema.index({ boardId: 1, number: 1 }, { unique: true });
 taskSchema.index({ assigneeId: 1, status: 1 });
 
+/**
+ * Card-shaped projection shared by the board payload and the move endpoint: everything a card
+ * renders, with comment count and "has description" computed server-side instead of shipping
+ * comment bodies and full descriptions.
+ */
+const CARD_PROJECTION = Object.freeze({
+  boardId: 1,
+  workspaceId: 1,
+  number: 1,
+  title: 1,
+  status: 1,
+  order: 1,
+  priority: 1,
+  assigneeId: 1,
+  labels: 1,
+  dueDate: 1,
+  createdBy: 1,
+  version: 1,
+  createdAt: 1,
+  updatedAt: 1,
+  commentCount: { $size: { $ifNull: ['$comments', []] } },
+  hasDescription: { $gt: [{ $strLenCP: { $ifNull: ['$description', ''] } }, 0] },
+});
+
+taskSchema.statics.CARD_PROJECTION = CARD_PROJECTION;
 taskSchema.statics.STATUSES = TASK_STATUSES;
 taskSchema.statics.PRIORITIES = TASK_PRIORITIES;
 taskSchema.statics.ORDER_GAP = ORDER_GAP;
@@ -138,7 +163,7 @@ taskSchema.statics.ORDER_GAP = ORDER_GAP;
  */
 taskSchema.statics.nextOrderForColumn = async function nextOrderForColumn(boardId, status) {
   const last = await this.findOne({ boardId, status })
-    .sort({ order: -1 })
+    .sort({ order: -1, _id: -1 })
     .select({ order: 1 })
     .lean();
   return last ? last.order + ORDER_GAP : ORDER_GAP;
@@ -167,7 +192,7 @@ taskSchema.statics.computeOrderBetween = function computeOrderBetween(prevOrder,
  * Returns the list of { _id, order, version } that changed.
  */
 taskSchema.statics.rebalanceColumn = async function rebalanceColumn(boardId, status) {
-  const tasks = await this.find({ boardId, status }).sort({ order: 1 }).select({ order: 1, version: 1 }).lean();
+  const tasks = await this.find({ boardId, status }).sort({ order: 1, _id: 1 }).select({ order: 1, version: 1 }).lean();
   if (tasks.length === 0) return [];
 
   const ops = [];
@@ -197,3 +222,4 @@ module.exports = Task;
 module.exports.TASK_STATUSES = TASK_STATUSES;
 module.exports.TASK_PRIORITIES = TASK_PRIORITIES;
 module.exports.ORDER_GAP = ORDER_GAP;
+module.exports.CARD_PROJECTION = CARD_PROJECTION;

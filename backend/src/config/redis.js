@@ -10,8 +10,9 @@ const keys = Object.freeze({
   board: (boardId) => `board:${boardId}`,
   boardGeneration: (boardId) => `boardgen:${boardId}`,
   boardWorkspace: (boardId) => `boardws:${boardId}`,
-  presence: (boardId) => `presence:board:${boardId}`,
-  presenceConnections: (boardId) => `presence:conn:${boardId}`,
+  // Sorted set of per-tab leases (see socketHandler). Named "lease" so it never collides with
+  // the plain-set keys used by earlier versions, which expire on their own.
+  presence: (boardId) => `presence:lease:${boardId}`,
   presenceProfiles: () => 'presence:profiles',
   membership: (workspaceId, userId) => `member:${workspaceId}:${userId}`,
   refreshToken: (jti) => `refresh:${jti}`,
@@ -194,8 +195,7 @@ async function purgeBoardKeys(boardId) {
       keys.board(id),
       keys.boardGeneration(id),
       keys.boardWorkspace(id),
-      keys.presence(id),
-      keys.presenceConnections(id)
+      keys.presence(id)
     );
   } catch (err) {
     console.error(`[redis] failed to purge keys for board ${id}: ${err.message}`);

@@ -37,7 +37,10 @@ function toClientTask(task) {
     createdAt: task.createdAt,
     updatedAt: task.updatedAt,
     commentCount: Array.isArray(task.comments) ? task.comments.length : task.commentCount || 0,
-    hasDescription: Boolean(task.description && task.description.length > 0),
+    hasDescription:
+      typeof task.hasDescription === 'boolean'
+        ? task.hasDescription
+        : Boolean(task.description && task.description.length > 0),
   };
 }
 
@@ -93,20 +96,20 @@ async function resolveTargetOrder({ boardId, status, taskId, prev, next }) {
   }
   if (prev) {
     const after = await Task.findOne({ boardId, status, order: { $gt: prev.order }, ...excludeSelf })
-      .sort({ order: 1 })
+      .sort({ order: 1, _id: 1 })
       .select({ order: 1 })
       .lean();
     return Task.computeOrderBetween(prev.order, after ? after.order : null);
   }
   if (next) {
     const before = await Task.findOne({ boardId, status, order: { $lt: next.order }, ...excludeSelf })
-      .sort({ order: -1 })
+      .sort({ order: -1, _id: -1 })
       .select({ order: 1 })
       .lean();
     return Task.computeOrderBetween(before ? before.order : null, next.order);
   }
   const last = await Task.findOne({ boardId, status, ...excludeSelf })
-    .sort({ order: -1 })
+    .sort({ order: -1, _id: -1 })
     .select({ order: 1 })
     .lean();
   return Task.computeOrderBetween(last ? last.order : null, null);
@@ -141,10 +144,12 @@ async function performMove({ taskId, boardId, workspaceId, actor, status, prevTa
     next,
   });
 
+  // The projection computes commentCount inside the same round trip (a move never changes
+  // comments, so the pre-update count is the post-update count).
   const before = await Task.findOneAndUpdate(
     { _id: id, boardId: boardObjectId, version },
     { $set: { status, order }, $inc: { version: 1 } },
-    { new: false, projection: { comments: 0 } }
+    { new: false, projection: Task.CARD_PROJECTION }
   ).lean();
 
   if (!before) {
@@ -157,7 +162,6 @@ async function performMove({ taskId, boardId, workspaceId, actor, status, prevTa
     order,
     version: before.version + 1,
     updatedAt: new Date(),
-    commentCount: undefined,
   });
 
   let rebalanced = [];
@@ -169,13 +173,6 @@ async function performMove({ taskId, boardId, workspaceId, actor, status, prevTa
       task.version = self.version;
     }
   }
-
-  // Comment count is needed by cards; fetch cheaply rather than shipping all comments.
-  const [countDoc] = await Task.aggregate([
-    { $match: { _id: new mongoose.Types.ObjectId(id) } },
-    { $project: { commentCount: { $size: { $ifNull: ['$comments', []] } } } },
-  ]);
-  task.commentCount = countDoc ? countDoc.commentCount : 0;
 
   await invalidateBoardCache(boardId);
 

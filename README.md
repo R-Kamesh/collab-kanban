@@ -5,9 +5,11 @@ A real-time collaborative workspace and Kanban issue tracker, in the style of Li
 | Layer | Stack |
 | --- | --- |
 | Frontend | React 18 (Vite), Tailwind CSS, Zustand, @dnd-kit, Axios, socket.io-client, Lucide |
-| Backend | Node.js 20, Express, Mongoose (MongoDB 7), ioredis (Redis 7), Socket.io + `@socket.io/redis-adapter` |
+| Backend | Node.js 24 LTS, Express, Mongoose (MongoDB 7), ioredis (Redis 7), Socket.io + `@socket.io/redis-adapter` |
 | Security | JWT (15 min access token + 7 day rotating HttpOnly refresh cookie), bcryptjs, zod, helmet, cors, Redis-backed express-rate-limit |
 | Infra | Docker Compose with healthchecks, nginx reverse proxy, seed script, latency and WebSocket benchmark |
+| Docs | [Engineering guide](docs/ENGINEERING_GUIDE.md) (every design decision explained, with interview Q&A) · [Project report](PROJECT_REPORT.md) |
+| Quality | 43 API/socket integration tests (node:test + supertest, real MongoDB + Redis), Vitest store tests, Playwright two-browser end-to-end tests, GitHub Actions CI |
 
 ---
 
@@ -144,6 +146,35 @@ Settings can be tuned in `.env` (they're passed through to the container by dock
 
 `BENCHMARK_TASKS`, `BENCHMARK_WARMUP`, `BENCHMARK_MOVE_CONCURRENCY` and `BENCHMARK_DELIVERY_TIMEOUT_MS` are also read by the script. Set them with `docker compose exec -e NAME=value backend node scripts/benchmark.js`.
 
+### Measured results
+
+Three consecutive runs on a laptop (16 GB RAM, MongoDB 8.0 and Redis 7.0 running locally under WSL2, server and 100 socket clients on the same machine):
+
+| Metric | MongoDB (`?nocache=true`) | Redis cache |
+| --- | --- | --- |
+| Board load, 500 tasks, average | 13.9–15.4 ms | 3.6–4.3 ms (**3.5–3.9× faster**) |
+| Board load, p95 | 17.6–20.1 ms | 7.5–8.4 ms |
+| Throughput, 10 concurrent clients | 95–106 req/s | 584–667 req/s |
+
+| WebSocket fan-out (100 clients, 500 moves) | Result |
+| --- | --- |
+| Messages delivered | 49,500 / 49,500 (**100%**) |
+| Average end-to-end propagation | 59–74 ms (p95 74–97 ms) |
+
+---
+
+## Testing
+
+Every suite runs against **real** MongoDB and Redis, not mocks, and runs in CI on every push ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
+
+| Suite | Command | What it covers |
+| --- | --- | --- |
+| Backend integration (43 tests) | `cd backend && npm test` | Auth (rotation, two-tab grace window, stolen-token replay revoking every session, CORS), RBAC (404 vs 403, owner and last-admin guards, instant role changes despite the cache), tasks (per-board numbering under concurrency, 409 conflicts, exactly-one-winner races, single-card moves, column rebalancing), cache (HIT/MISS, `?nocache`, invalidation on every write, the generation check that blocks stale refills), sockets (auth, presence with multiple tabs, ghost users from a crashed server, broadcasts that skip the sender, socket moves, flood throttling, kicks on removal, board deletion) |
+| Frontend unit (7 tests) | `cd frontend && npm test` | The board store: optimistic moves, rapid repeated moves (no false conflict), conflict handling, rollback, version ordering of live events, live highlights |
+| End-to-end (8 tests) | `cd frontend && npm run test:e2e` | Two real Chromium browsers signed in as different users: registration and session restore, presence, a drag-and-drop move appearing live for the teammate, live task creation, live comments, and a simultaneous edit caught as a conflict |
+
+The backend tests use the database `collab_kanban_test` and Redis logical DB 15, and wipe both at the start. The end-to-end tests start the backend and Vite automatically if they aren't already running, and re-seed the demo data first.
+
 ---
 
 ## Design preview (no backend needed)
@@ -270,6 +301,7 @@ Then sign in at your web URL as `alice@demo.test` / `Password123`. The demo acco
 - **Reuse detection:** presenting an old, already-used refresh token revokes **every session** for that user.
 - **Multi-tab grace window:** if two tabs refresh at the same moment, the loser gets a retryable `409 REFRESH_IN_PROGRESS` instead of being logged out.
 - **Axios interceptor:** concurrent 401s (`TOKEN_EXPIRED`) share **one** refresh request, and the original request is retried **once**.
+- **Proactive renewal:** the client renews the access token a minute before it expires and extends the live socket in place (`auth:refresh`), so the WebSocket is never dropped at the 15-minute mark.
 - **Sockets:** the socket.io handshake is authenticated with the same JWT. The server disconnects a socket when its token expires (`auth:expired`); the client refreshes and reconnects, or extends the session in place with `auth:refresh`.
 
 ### Workspace RBAC
@@ -291,9 +323,10 @@ Non-members get `404` so they can't tell a workspace exists; members without the
 
 ### Real-time sync and optimistic concurrency
 - `@socket.io/redis-adapter` sends broadcasts through Redis pub/sub, so any number of backend copies can serve the same room.
-- **Presence:** each board's active users live in a Redis Set, `presence:board:{boardId}`, with a per-user connection count (`presence:conn:{boardId}`) updated atomically in Lua, so a second tab doesn't trigger a "left" event. A `presence:update` event goes out on every join and leave.
+- **Presence (crash-safe):** each open tab holds a *lease* in a Redis sorted set, `presence:lease:{boardId}`: the member is `userId|socketId` and the score is the lease's expiry time. Every server renews its own sockets' leases on a heartbeat (every 15 s, leases last 45 s). If a server crashes without cleaning up, its leases simply expire, and the next heartbeat on a surviving server prunes them and broadcasts the corrected list. A user counts as present while any of their tabs holds a live lease, so closing one of two tabs doesn't make them disappear.
 - **Version checks:** every task has an integer `version`. Updates and moves run `findOneAndUpdate({ _id, version: clientVersion }, { ..., $inc: { version: 1 } })`. If the version doesn't match, the server returns **HTTP 409 `VERSION_CONFLICT`** together with the current task. The UI offers "overwrite with mine" or "discard mine".
 - **Broadcasts:** successful writes emit `task:moved`, `task:updated`, `task:created`, `task:deleted` or `task:commented` to room `board:{boardId}`. The client that made the change sends an `X-Socket-Id` header so it doesn't receive its own broadcast back.
+- **Rapid repeated moves:** the client sends moves for one card one at a time. Drops made while a request is in flight collapse into one follow-up that carries the version the server just returned, so fast dragging never produces a false `409`.
 - **Ordering:** cards use spaced numeric positions, so moving a card updates **only that card**. A column is re-spaced automatically if floating-point precision runs out.
 
 ### MongoDB indexes
@@ -360,6 +393,7 @@ All endpoints are under `/api`. Errors always have the shape `{ "error": { "code
 ├── backend/
 │   ├── server.js             Express + Socket.io bootstrap, graceful shutdown
 │   ├── scripts/              seed.js, benchmark.js
+│   ├── test/                 integration tests (auth, rbac, tasks, cache, realtime)
 │   └── src/
 │       ├── config/           db.js (Mongoose), redis.js (ioredis clients, keys, cache helpers)
 │       ├── models/           User, Workspace, Board, Task, ActivityLog
@@ -369,9 +403,10 @@ All endpoints are under `/api`. Errors always have the shape `{ "error": { "code
 │       └── sockets/          socketHandler.js (rooms, presence, task:move)
 └── frontend/
     ├── Dockerfile, nginx.conf.template (backend address set via env)
+    ├── e2e/                  Playwright tests: two real browsers on one board
     └── src/
         ├── api/              axiosClient.js (refresh interceptor), socket.js
-        ├── store/            useAuthStore.js, useBoardStore.js
+        ├── store/            useAuthStore.js, useWorkspaceStore.js, useBoardStore.js (+ .test.js)
         ├── components/       Navbar, KanbanBoard, TaskColumn, TaskCard, TaskModal, ActiveUsersBadge
         ├── pages/            Login, Register, Dashboard, BoardView
         └── lib/ui.js         status, priority and formatting helpers

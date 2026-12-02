@@ -4,7 +4,7 @@ export { Avatar };
 
 /**
  * Live presence for the current board, fed by `presence:update` socket events
- * (backed by the Redis Set presence:board:{boardId}).
+ * (backed by per-tab leases in the Redis sorted set presence:lease:{boardId}).
  */
 export default function ActiveUsersBadge({ users, currentUserId, max = 4 }) {
   const list = Array.isArray(users) ? users : [];
@@ -14,7 +14,11 @@ export default function ActiveUsersBadge({ users, currentUserId, max = 4 }) {
   const others = ordered.length - (ordered.some((u) => u._id === currentUserId) ? 1 : 0);
 
   return (
-    <div className="group relative flex items-center gap-2 rounded-full border border-line bg-surface py-0.5 pl-1 pr-2.5 shadow-card">
+    <div
+      role="status"
+      aria-label="People on this board"
+      className="group relative flex items-center gap-2 rounded-full border border-line bg-surface py-0.5 pl-1 pr-2.5 shadow-card"
+    >
       <div className="flex -space-x-1.5">
         {visible.map((user) => (
           <span key={user._id} className="relative">

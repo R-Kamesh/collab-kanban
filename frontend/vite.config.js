@@ -23,6 +23,10 @@ export default defineConfig({
       },
     },
   },
+  // Unit tests (Vitest) live next to the code; browser tests in e2e/ run under Playwright.
+  test: {
+    include: ['src/**/*.test.{js,jsx}'],
+  },
   build: {
     outDir: 'dist',
     sourcemap: false,

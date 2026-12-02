@@ -19,6 +19,49 @@ export function getAccessToken() {
 
 export function setAccessToken(token) {
   accessToken = token || null;
+  scheduleProactiveRefresh();
+}
+
+/* ---------------------------- Proactive refresh ---------------------------- */
+// Renew the access token shortly before it expires. Without this, the first request after
+// 15 minutes fails with 401 (then retries), and the server drops the live socket at expiry,
+// which makes presence avatars flicker. With it, the socket is extended in place.
+const REFRESH_LEAD_MS = 60 * 1000;
+const MIN_REFRESH_DELAY_MS = 5 * 1000;
+const RETRY_AFTER_NETWORK_ERROR_MS = 30 * 1000;
+let proactiveTimer = null;
+
+function tokenExpiryMs(token) {
+  try {
+    const payload = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+    const { exp } = JSON.parse(atob(payload));
+    return typeof exp === 'number' ? exp * 1000 : null;
+  } catch (err) {
+    return null; // not a JWT (e.g. the design-preview mock): nothing to schedule
+  }
+}
+
+function scheduleProactiveRefresh(delayOverride) {
+  clearTimeout(proactiveTimer);
+  proactiveTimer = null;
+  if (!accessToken) return;
+  const expiresAt = tokenExpiryMs(accessToken);
+  if (!expiresAt && delayOverride === undefined) return;
+  const delay =
+    delayOverride !== undefined ? delayOverride : Math.max(MIN_REFRESH_DELAY_MS, expiresAt - Date.now() - REFRESH_LEAD_MS);
+  proactiveTimer = setTimeout(() => {
+    // eslint-disable-next-line no-use-before-define
+    refreshSession().catch((err) => {
+      if (err && err.response && err.response.status === 401) {
+        // The refresh cookie is gone or revoked: the session is really over.
+        setAccessToken(null);
+        sessionHandlers.onExpired();
+      } else {
+        // Offline or server waking up: keep the current token and try again soon.
+        scheduleProactiveRefresh(RETRY_AFTER_NETWORK_ERROR_MS);
+      }
+    });
+  }, delay);
 }
 
 export function setSocketId(id) {

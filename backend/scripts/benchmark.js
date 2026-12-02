@@ -379,7 +379,7 @@ async function runSocketBenchmark({ boardId, socketUsers, tasks }) {
     throw new Error(`Only ${joined.length} sockets joined the board room`);
   }
   await sleep(250);
-  const presenceSize = await getRedis().scard(keys.presence(String(boardId)));
+  const presenceSize = await getRedis().zcard(keys.presence(String(boardId)));
   log(`Sockets: ${joined.length}/${socketUsers.length} joined room board:${boardId} (presence set size ${presenceSize})`);
 
   // Delivery tracking -------------------------------------------------------
@@ -465,7 +465,7 @@ async function runSocketBenchmark({ boardId, socketUsers, tasks }) {
   // Teardown ----------------------------------------------------------------
   clients.forEach(({ socket }) => socket.disconnect());
   await sleep(1000);
-  const presenceAfter = await getRedis().scard(keys.presence(String(boardId)));
+  const presenceAfter = await getRedis().zcard(keys.presence(String(boardId)));
 
   return {
     clientsRequested: socketUsers.length,

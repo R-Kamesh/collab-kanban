@@ -205,10 +205,12 @@ const deleteWorkspace = asyncHandler(async (req, res) => {
   const boardIds = await workspaceBoardIds(workspaceId);
   const users = memberIds(workspace);
 
-  await Task.deleteMany({ workspaceId });
-  await Board.deleteMany({ workspaceId });
-  await ActivityLog.deleteMany({ workspaceId });
+  // Parent first, children after: anything created concurrently fails its parent lookup, and the
+  // sweeps that follow remove whatever slipped through.
   await Workspace.deleteOne({ _id: workspaceId });
+  await Board.deleteMany({ workspaceId });
+  await Task.deleteMany({ workspaceId });
+  await ActivityLog.deleteMany({ workspaceId });
 
   await Promise.all([
     ...boardIds.map((id) => purgeBoardKeys(id)),

@@ -79,6 +79,12 @@ function emptyBoardState() {
 let detachSocket = null;
 let notificationSeq = 0;
 let refreshInFlight = null;
+let refreshQueued = false;
+// Per-task move queue. A move request carries the version the client last saw; firing a second
+// move before the first one's reply would send a stale version and earn a false 409. Instead,
+// moves for one card run one at a time, and drops made while a request is in flight collapse
+// into a single follow-up that uses the version the server just returned.
+const moveQueues = new Map();
 // Incremented on every load/leave so a stale in-flight load (e.g. React StrictMode's
 // mount → unmount → mount) can never apply its payload or attach a second set of listeners.
 let loadSeq = 0;
@@ -241,7 +247,13 @@ export const useBoardStore = create((set, get) => {
     /** Silent re-fetch (after reconnects or membership changes). */
     async refreshBoard() {
       const { boardId } = get();
-      if (!boardId || refreshInFlight) return;
+      if (!boardId) return;
+      if (refreshInFlight) {
+        // The in-flight request may have been answered before the change that triggered this
+        // call, so run exactly one more refresh after it instead of dropping the request.
+        refreshQueued = true;
+        return;
+      }
       refreshInFlight = api
         .get(`/boards/${boardId}`)
         .then((response) => {
@@ -255,6 +267,10 @@ export const useBoardStore = create((set, get) => {
         })
         .finally(() => {
           refreshInFlight = null;
+          if (refreshQueued) {
+            refreshQueued = false;
+            get().refreshBoard();
+          }
         });
     },
 
@@ -266,6 +282,7 @@ export const useBoardStore = create((set, get) => {
       }
       recentTimers.forEach((timer) => clearTimeout(timer));
       recentTimers.clear();
+      refreshQueued = false;
       set({ ...emptyBoardState() });
     },
 
@@ -354,30 +371,66 @@ export const useBoardStore = create((set, get) => {
       const state = get();
       const task = state.tasks[taskId];
       if (!task) return;
-      const snapshot = { ...task };
 
+      // Optimistic placement happens immediately for every drop.
       const prevOrder = prevTaskId && state.tasks[prevTaskId] ? state.tasks[prevTaskId].order : undefined;
       const nextOrder = nextTaskId && state.tasks[nextTaskId] ? state.tasks[nextTaskId].order : undefined;
       upsertTasks([{ ...task, status, order: orderBetween(prevOrder, nextOrder) }]);
 
+      const target = { status, prevTaskId: prevTaskId || null, nextTaskId: nextTaskId || null };
+      const existing = moveQueues.get(taskId);
+      if (existing) {
+        existing.pending = target; // latest drop wins; sent when the in-flight request returns
+        return;
+      }
+
+      const queue = { pending: null };
+      moveQueues.set(taskId, queue);
+      const snapshot = { ...task };
+      let request = target;
+      let first = true;
       try {
-        const { data } = await api.patch(`/tasks/${taskId}/move`, {
-          status,
-          prevTaskId: prevTaskId || null,
-          nextTaskId: nextTaskId || null,
-          version: task.version,
-        });
-        upsertTasks([data.task]);
-        if (data.rebalanced && data.rebalanced.length) applyRebalanced(data.rebalanced);
-      } catch (err) {
-        if (apiErrorCode(err) === 'VERSION_CONFLICT') {
-          const details = apiErrorDetails(err);
-          if (details && details.task) upsertTasks([details.task]);
-          notify('warning', 'Someone else changed this card first — showing the latest version.');
-        } else {
-          upsertTasks([snapshot]);
-          notify('error', apiErrorMessage(err, 'Could not move the task'));
+        while (request) {
+          const current = get().tasks[taskId];
+          if (!current) break; // deleted meanwhile
+          try {
+            const { data } = await api.patch(`/tasks/${taskId}/move`, { ...request, version: current.version });
+            if (data.rebalanced && data.rebalanced.length) {
+              applyRebalanced(data.rebalanced.filter((r) => r._id !== taskId));
+            }
+            if (queue.pending) {
+              // Another drop is queued: adopt the server's version but keep the local position.
+              mutateTasks((tasks) => {
+                if (tasks[taskId]) tasks[taskId] = { ...tasks[taskId], version: data.task.version };
+              });
+            } else {
+              upsertTasks([data.task]);
+            }
+          } catch (err) {
+            queue.pending = null;
+            if (apiErrorCode(err) === 'VERSION_CONFLICT') {
+              const details = apiErrorDetails(err);
+              if (details && details.task) upsertTasks([{ ...details.task, version: details.task.version }]);
+              notify('warning', 'Someone else changed this card first — showing the latest version.');
+            } else {
+              notify('error', apiErrorMessage(err, 'Could not move the task'));
+              // Undo locally: exact snapshot for a first failure, otherwise ask the server.
+              if (first) {
+                mutateTasks((tasks) => {
+                  if (tasks[taskId]) tasks[taskId] = snapshot;
+                });
+              } else {
+                get().refreshBoard();
+              }
+            }
+            break;
+          }
+          first = false;
+          request = queue.pending;
+          queue.pending = null;
         }
+      } finally {
+        moveQueues.delete(taskId);
       }
     },
 

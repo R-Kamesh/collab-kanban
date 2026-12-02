@@ -29,7 +29,6 @@ const { schemas: taskSchemas } = require('../routes/taskRoutes');
 const boardRoom = (boardId) => `board:${boardId}`;
 const userRoom = (userId) => `user:${userId}`;
 
-const PRESENCE_TTL_SECONDS = 6 * 60 * 60;
 const SERVER_EVENT_KICK = 'presence:kick';
 const SERVER_EVENT_PURGE = 'board:purge';
 
@@ -38,39 +37,19 @@ const BUCKET_CAPACITY = 30;
 const BUCKET_REFILL_PER_SEC = 15;
 
 /**
- * Presence uses a Redis Set of user ids per board (presence:board:{boardId}) plus a hash of
- * per-user connection counts, updated atomically in Lua. A user with two tabs open stays
- * present until their last socket leaves.
+ * Presence is crash-safe by design. Each board has a Redis sorted set (presence:lease:{boardId})
+ * whose members are "{userId}|{socketId}" (one entry per open tab) and whose scores are lease
+ * expiry times in ms. Every node renews the leases of its own sockets on a heartbeat, so if a
+ * node dies without cleaning up, its entries simply expire within PRESENCE_LEASE_MS and the next
+ * heartbeat on a surviving node prunes them and broadcasts the corrected list.
+ * A user is "present" while at least one of their tabs holds a live lease.
  */
-const PRESENCE_JOIN_SCRIPT = `
-local count = redis.call('HINCRBY', KEYS[2], ARGV[1], 1)
-redis.call('SADD', KEYS[1], ARGV[1])
-redis.call('EXPIRE', KEYS[1], tonumber(ARGV[2]))
-redis.call('EXPIRE', KEYS[2], tonumber(ARGV[2]))
-return count
-`;
-
-const PRESENCE_LEAVE_SCRIPT = `
-local count = redis.call('HINCRBY', KEYS[2], ARGV[1], -1)
-if count <= 0 then
-  redis.call('HDEL', KEYS[2], ARGV[1])
-  redis.call('SREM', KEYS[1], ARGV[1])
-end
-return count
-`;
+const PRESENCE_LEASE_MS = Number(process.env.PRESENCE_LEASE_MS || 45000);
+const PRESENCE_HEARTBEAT_MS = Number(process.env.PRESENCE_HEARTBEAT_MS || 15000);
+const presenceMember = (userId, socketId) => `${userId}|${socketId}`;
 
 let ioRef = null;
-
-function redisWithScripts() {
-  const client = getRedis();
-  if (typeof client.presenceJoin !== 'function') {
-    client.defineCommand('presenceJoin', { numberOfKeys: 2, lua: PRESENCE_JOIN_SCRIPT });
-  }
-  if (typeof client.presenceLeave !== 'function') {
-    client.defineCommand('presenceLeave', { numberOfKeys: 2, lua: PRESENCE_LEAVE_SCRIPT });
-  }
-  return client;
-}
+let heartbeatTimer = null;
 
 function safeAck(ack) {
   return typeof ack === 'function' ? ack : () => {};
@@ -122,9 +101,20 @@ function emitToUsers(userIds, event, payload) {
 
 /* ------------------------------- Presence ------------------------------- */
 
+/** Drop expired leases; returns how many were removed. */
+async function prunePresence(boardId) {
+  return getRedis().zremrangebyscore(keys.presence(boardId), '-inf', Date.now());
+}
+
+/** Distinct user ids holding a live lease on the board. */
+async function presentUserIds(boardId) {
+  const members = await getRedis().zrangebyscore(keys.presence(boardId), Date.now(), '+inf');
+  return Array.from(new Set(members.map((m) => m.split('|')[0])));
+}
+
 async function listPresence(boardId) {
   const redis = getRedis();
-  const userIds = await redis.smembers(keys.presence(boardId));
+  const userIds = await presentUserIds(boardId);
   if (userIds.length === 0) return [];
   const profiles = await redis.hmget(keys.presenceProfiles(), ...userIds);
   return profiles
@@ -153,14 +143,15 @@ async function joinBoard(socket, boardId) {
   if (socket.data.boards.has(boardId)) {
     return listPresence(boardId);
   }
+  const key = keys.presence(boardId);
+  await getRedis()
+    .multi()
+    .zadd(key, Date.now() + PRESENCE_LEASE_MS, presenceMember(socket.data.user.id, socket.id))
+    .pexpire(key, PRESENCE_LEASE_MS * 2)
+    .exec();
+  // Only mark the socket as joined once its lease exists, so a Redis failure leaves no half-state.
   socket.data.boards.add(boardId);
   await socket.join(boardRoom(boardId));
-  await redisWithScripts().presenceJoin(
-    keys.presence(boardId),
-    keys.presenceConnections(boardId),
-    socket.data.user.id,
-    PRESENCE_TTL_SECONDS
-  );
   const users = await listPresence(boardId);
   socket.to(boardRoom(boardId)).emit('presence:update', { boardId, users });
   return users;
@@ -171,17 +162,56 @@ async function leaveBoard(socket, boardId, { broadcast = true } = {}) {
   socket.data.boards.delete(boardId);
   await socket.leave(boardRoom(boardId));
   try {
-    await redisWithScripts().presenceLeave(
-      keys.presence(boardId),
-      keys.presenceConnections(boardId),
-      socket.data.user.id
-    );
+    await getRedis().zrem(keys.presence(boardId), presenceMember(socket.data.user.id, socket.id));
   } catch (err) {
     console.error(`[socket] presence leave failed for ${boardId}: ${err.message}`);
   }
   if (broadcast) {
     await broadcastPresence(boardId);
   }
+}
+
+/**
+ * Heartbeat: renew the lease of every (socket, board) pair on this node in one pipeline, then
+ * prune expired leases on those boards. Leases left behind by a crashed node are removed here,
+ * and the corrected presence list is broadcast so avatars of ghost users disappear.
+ */
+async function presenceHeartbeat() {
+  const sockets = localSockets().filter((s) => s.data.user && s.data.boards && s.data.boards.size > 0);
+  if (sockets.length === 0) return;
+
+  const expiresAt = Date.now() + PRESENCE_LEASE_MS;
+  const boards = new Set();
+  const pipeline = getRedis().pipeline();
+  sockets.forEach((socket) => {
+    socket.data.boards.forEach((boardId) => {
+      boards.add(boardId);
+      // XX: only renew existing leases, never resurrect one that a kick or leave removed.
+      pipeline.zadd(keys.presence(boardId), 'XX', expiresAt, presenceMember(socket.data.user.id, socket.id));
+    });
+  });
+  boards.forEach((boardId) => pipeline.pexpire(keys.presence(boardId), PRESENCE_LEASE_MS * 2));
+  await pipeline.exec();
+
+  await Promise.all(
+    Array.from(boards).map(async (boardId) => {
+      const removed = await prunePresence(boardId);
+      if (removed > 0) await broadcastPresence(boardId);
+    })
+  );
+}
+
+function startPresenceHeartbeat() {
+  if (heartbeatTimer) return;
+  heartbeatTimer = setInterval(() => {
+    presenceHeartbeat().catch((err) => console.error(`[socket] presence heartbeat failed: ${err.message}`));
+  }, PRESENCE_HEARTBEAT_MS);
+  if (typeof heartbeatTimer.unref === 'function') heartbeatTimer.unref();
+}
+
+function stopPresenceHeartbeat() {
+  if (heartbeatTimer) clearInterval(heartbeatTimer);
+  heartbeatTimer = null;
 }
 
 /* ------------------------- Cluster-wide operations ------------------------- */
@@ -236,6 +266,7 @@ async function purgeBoardRoom(boardId, { reason = 'BOARD_DELETED' } = {}) {
 
 /** Graceful shutdown: release this node's presence entries before Redis closes. */
 async function cleanupLocalPresence() {
+  stopPresenceHeartbeat();
   const affected = new Set();
   await Promise.all(
     localSockets().flatMap((socket) =>
@@ -442,6 +473,7 @@ function registerSocketHandlers(io) {
 
   io.use(authenticateSocket);
   io.on('connection', registerConnectionHandlers);
+  startPresenceHeartbeat();
 
   // Cross-node coordination via the Redis adapter.
   io.on(SERVER_EVENT_KICK, (payload) => {
@@ -464,6 +496,9 @@ module.exports = {
   emitToUser,
   emitToUsers,
   listPresence,
+  presentUserIds,
+  presenceHeartbeat,
+  stopPresenceHeartbeat,
   broadcastPresence,
   kickUserFromBoards,
   purgeBoardRoom,

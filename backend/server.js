@@ -111,12 +111,15 @@ function buildApp(allowedOrigins) {
   return app;
 }
 
-async function start() {
+/**
+ * Connect to MongoDB and Redis and assemble the HTTP + Socket.io server without listening.
+ * Used by start() and by the integration tests (which listen on a random port).
+ */
+async function createServer({ allowedOrigins = parseOrigins() } = {}) {
   assertJwtConfig();
   await connectDB();
   await connectRedis();
 
-  const allowedOrigins = parseOrigins();
   const app = buildApp(allowedOrigins);
   const server = http.createServer(app);
 
@@ -137,6 +140,22 @@ async function start() {
   registerSocketHandlers(io);
   app.set('io', io);
 
+  return { app, server, io, allowedOrigins };
+}
+
+/** Close everything opened by createServer (tests and graceful shutdown share this order). */
+async function closeServer({ server, io }) {
+  server.close();
+  await cleanupLocalPresence();
+  await new Promise((resolve) => io.close(() => resolve()));
+  await disconnectRedis();
+  await disconnectDB();
+}
+
+async function start() {
+  const instance = await createServer();
+  const { server, allowedOrigins } = instance;
+
   await new Promise((resolve) => server.listen(PORT, '0.0.0.0', resolve));
   console.log(`[server] listening on :${PORT} (${process.env.NODE_ENV || 'development'})`);
   console.log(`[server] allowed origins: ${allowedOrigins.join(', ')}`);
@@ -154,11 +173,7 @@ async function start() {
     forceExit.unref();
 
     try {
-      server.close();
-      await cleanupLocalPresence();
-      await new Promise((resolve) => io.close(() => resolve()));
-      await disconnectRedis();
-      await disconnectDB();
+      await closeServer(instance);
       console.log('[server] shutdown complete');
       process.exit(0);
     } catch (err) {
@@ -187,4 +202,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { buildApp, start };
+module.exports = { buildApp, createServer, closeServer, start };

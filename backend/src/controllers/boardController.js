@@ -22,24 +22,7 @@ const COLUMN_TITLES = Object.freeze({
 });
 
 /** Fields shipped for each card in the board payload (no comment bodies / full descriptions). */
-const TASK_CARD_PROJECTION = {
-  boardId: 1,
-  workspaceId: 1,
-  number: 1,
-  title: 1,
-  status: 1,
-  order: 1,
-  priority: 1,
-  assigneeId: 1,
-  labels: 1,
-  dueDate: 1,
-  createdBy: 1,
-  version: 1,
-  createdAt: 1,
-  updatedAt: 1,
-  commentCount: { $size: { $ifNull: ['$comments', []] } },
-  hasDescription: { $gt: [{ $strLenCP: { $ifNull: ['$description', ''] } }, 0] },
-};
+const TASK_CARD_PROJECTION = Task.CARD_PROJECTION;
 
 function serializeBoard(board) {
   return {
@@ -83,7 +66,7 @@ async function buildBoardPayload(boardId) {
       .lean(),
     Task.aggregate([
       { $match: { boardId: board._id } },
-      { $sort: { status: 1, order: 1 } },
+      { $sort: { status: 1, order: 1, _id: 1 } },
       { $project: TASK_CARD_PROJECTION },
     ]),
   ]);
@@ -253,8 +236,11 @@ const deleteBoard = asyncHandler(async (req, res) => {
     throw new AppError('Board not found', 404, 'BOARD_NOT_FOUND');
   }
 
-  const { deletedCount } = await Task.deleteMany({ boardId });
+  // Board first: a task create racing this delete then fails its board lookup (404) instead of
+  // inserting into a board whose tasks were already swept. The sweep runs after, so even a create
+  // that slipped past the lookup is removed.
   await Board.deleteOne({ _id: boardId });
+  const { deletedCount } = await Task.deleteMany({ boardId });
 
   await purgeBoardKeys(boardId);
   await invalidateBoardWorkspaceCache(boardId);
