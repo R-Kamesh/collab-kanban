@@ -1,5 +1,7 @@
 # Collab Kanban
 
+[![CI](https://github.com/R-Kamesh/collab-kanban/actions/workflows/ci.yml/badge.svg)](https://github.com/R-Kamesh/collab-kanban/actions/workflows/ci.yml) [![Live demo](https://img.shields.io/badge/live-collab--kanban--web.onrender.com-5b5bd6)](https://collab-kanban-web.onrender.com)
+
 A real-time collaborative workspace and Kanban issue tracker, in the style of Linear and Trello. Several people can work on the same board at once: card moves, edits, comments and who's online sync instantly over WebSockets. Board reads are served from a Redis cache, and edits use optimistic concurrency, so a stale write gets a `409 Conflict` instead of silently overwriting someone else's change.
 
 | Layer | Stack |
